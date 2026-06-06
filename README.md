@@ -1,75 +1,104 @@
-# WinUpdate Agent
+# WinUpdate Agent / WinUpdate 智能助手
+
+**LLM-powered Windows Update governance agent** — control Windows Update with natural language.
 
 **LLM 驱动的 Windows Update 智能治理助手** — 一句人话，搞定 Windows 更新开关。
 
 ---
 
-## 解决的痛点
+## ⚠️ Important Warning / 重要提醒
+
+> **Disabling Windows Update WILL break Microsoft Store.**
+>
+> The four services this tool manages (`wuauserv`, `UsoSvc`, `BITS`, `WaaSMedicSvc`) are shared between Windows Update and Microsoft Store. When you set `enable=False`, the Store will stop working — apps cannot be downloaded or updated. This is expected behavior, not a bug. If you later need the Store, run the tool again with `enable=True`.
+>
+> ---
+>
+> **禁用 Windows 自动更新会导致微软应用商店也无法使用。**
+>
+> 本工具管理的四个服务（`wuauserv`、`UsoSvc`、`BITS`、`WaaSMedicSvc`）是 Windows Update 和微软应用商店共用的基础设施。当你设置 `enable=False` 彻底禁用更新时，应用商店将同步失效——无法下载或更新应用。这是 Windows 系统设计使然，并非程序 Bug。如需恢复商店功能，请重新执行 `enable=True`。
+
+---
+
+## 解决的痛点 / The Problem
 
 Windows 更新机制有时会"抽风"：
 
-- 微软商店（Microsoft Store）突然打不开，报错 0x80070422 或一直转圈
+- 微软商店（Microsoft Store）突然打不开，报错 `0x80070422` 或一直转圈
 - 系统自动更新在你开会 / 打游戏时弹出重启倒计时
 - 网上搜到的"禁用更新"教程要求你手动折腾服务、注册表、计划任务，**极易误操作**
 
-这些问题在很多企业环境中归因于 **WUB (Windows Update Blocker)** 机制 —— 某个服务或计划任务被意外禁用，导致连锁反应，商店和更新双双瘫痪。
+这些问题的根因通常是 **WUB (Windows Update Blocker)** 机制 —— 某个服务或计划任务被意外禁用，导致连锁反应，商店和更新双双瘫痪。
 
 WinUpdate Agent 把这一切封装成一个 **LLM Agent**。你用自然语言告诉它你想干嘛，它自己判断该启用还是禁用哪些服务，自动执行，然后告诉你每一步的结果。
 
----
-
-## 工作原理
-
-```
-你说："我想用应用商店，帮我解开限制"
-        │
-        ▼
-   FastAPI /api/chat
-        │
-        ▼
-   ChatOpenAI (GPT-4o-mini / 任何兼容 API)
-        │  理解意图 → 决定启用 Windows Update
-        ▼
-   AgentExecutor 调用 windows_update_control(enable=True)
-        │
-        ├─ 恢复四大服务启动类型：wuauserv / UsoSvc / BITS / WaaSMedicSvc
-        ├─ 启动这些服务
-        └─ 重新启用 \Microsoft\Windows\WindowsUpdate\ 下的计划任务
-        │
-        ▼
-   返回每一步的操作结果 + Agent 的自然语言解释
-```
-
-核心工具 `windows_update_control` 的行为对标 **WUB (Windows Update Blocker)** 的彻底性——不仅关服务，还处理计划任务，防止 Windows 自己偷偷改回来。
+> ---
+>
+> Windows Update can be a headache:
+>
+> - Microsoft Store suddenly stops working (error `0x80070422`), or gets stuck loading
+> - Automatic updates force a reboot countdown during meetings or gaming sessions
+> - Online "disable updates" tutorials tell you to manually fiddle with services, registry, and Task Scheduler — **one wrong click and things break worse**
+>
+> The root cause is often the **WUB (Windows Update Blocker)** pattern — a service or scheduled task gets disabled by accident, triggering a chain reaction that kills both the Store and Windows Update.
+>
+> WinUpdate Agent wraps all of this into an **LLM Agent**. Tell it what you want in plain language, and it decides which services to enable or disable, executes the changes, and reports back every step.
 
 ---
 
-## 项目结构
+## 工作原理 / How It Works
+
+```
+You say: "我想用应用商店，帮我解开限制"
+(I want to use Microsoft Store, unlock it for me)
+        │
+        ▼
+   FastAPI POST /api/chat
+        │
+        ▼
+   ChatOpenAI (GPT-4o-mini / any OpenAI-compatible API)
+        │  Understands intent → decides to ENABLE Windows Update
+        ▼
+   AgentExecutor calls windows_update_control(enable=True)
+        │
+        ├─ Restores 4 services: wuauserv / UsoSvc / BITS / WaaSMedicSvc
+        ├─ Starts them
+        └─ Re-enables scheduled tasks under \Microsoft\Windows\WindowsUpdate\
+        │
+        ▼
+   Returns step-by-step results + Agent's natural-language explanation
+```
+
+The core tool `windows_update_control` mirrors the thoroughness of **WUB (Windows Update Blocker)** — it doesn't just toggle services; it also handles scheduled tasks so Windows can't silently revert your changes.
+
+---
+
+## 项目结构 / Project Structure
 
 ```
 WinUpdate Agent/
-├── main.py             # FastAPI 入口，Agent 编排
-├── tools.py            # LangChain @tool：windows_update_control + 辅助探查工具
-├── requirements.txt    # Python 依赖
-├── .env.example        # 环境变量模板（可安全提交到 Git）
+├── main.py             # FastAPI entry point, Agent orchestration
+├── tools.py            # LangChain @tool definitions
+├── requirements.txt
+├── .env.example        # Environment template (safe to commit)
 ├── .gitignore
 └── README.md
 ```
 
 ---
 
-## 快速开始
+## 快速开始 / Quick Start
 
-### 环境要求
+### 环境要求 / Requirements
 
-- **Windows 10 / 11**（工具调用 `pywin32` + `schtasks`）
+- **Windows 10 / 11** (uses `pywin32` + `schtasks`)
 - Python 3.10+
-- 一个 OpenAI-compatible 的 API Key（支持 OpenAI 官方、中转 API、本地 Ollama/vLLM）
+- An OpenAI-compatible API key (OpenAI official, proxy, or local Ollama/vLLM)
 
-### 1. 克隆 & 安装依赖
+### 1. 克隆并安装依赖 / Clone & Install
 
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/FrostLeafKEE/WinUpdate-Agent.git
 cd "WinUpdate Agent"
 
 python -m venv venv
@@ -79,33 +108,30 @@ venv\Scripts\activate        # Windows
 pip install -r requirements.txt
 ```
 
-### 2. 配置 API Key
+### 2. 配置 API Key / Configuration
 
 ```bash
 copy .env.example .env      # Windows
 # cp .env.example .env      # Linux/macOS
 ```
 
-编辑 `.env`，填入你的 Key：
+Edit `.env` and fill in your key:
 
 ```ini
 OPENAI_API_KEY=sk-your-real-key-here
 ```
 
-> **使用本地模型？** 修改 `OPENAI_BASE_URL` 指向你的 Ollama/vLLM 地址，`OPENAI_API_KEY` 填任意非空值即可。
+> Using a local model (Ollama/vLLM)? Set `OPENAI_BASE_URL` to your local endpoint — `OPENAI_API_KEY` can be any non-empty value.
 
-### 3. 启动
+### 3. 启动 / Launch
 
-> ### ⚠️ 必须以管理员身份运行
+> ### ⚠️ 必须以管理员身份运行 / MUST run as Administrator
 >
-> 本程序需要通过 Windows Service Control Manager 修改服务启动类型和启停服务。
-> 不以管理员身份运行时，工具会返回权限错误提示，Agent 无法完成任何修改操作。
+> This program modifies Windows service startup types and starts/stops services via the Service Control Manager. Without admin privileges, every operation will fail with a permission error.
 >
-> ```
-> Win+X → 终端(管理员) / PowerShell(管理员)
-> ```
+> **Windows:** `Win+X` → 终端(管理员) / PowerShell(管理员)
 >
-> 或右键点击终端图标 → **以管理员身份运行**，然后：
+> Or right-click your terminal icon → **Run as Administrator**, then:
 
 ```bash
 cd "WinUpdate Agent"
@@ -113,7 +139,7 @@ venv\Scripts\activate
 python main.py
 ```
 
-启动成功输出：
+Successful startup:
 
 ```
 ==========================================================
@@ -130,11 +156,11 @@ python main.py
 
 ---
 
-## API 接口
+## API 接口 / API Reference
 
-### `POST /api/chat` — 对话
+### `POST /api/chat` — 对话 / Chat
 
-**请求体：**
+**Request:**
 
 ```json
 {
@@ -142,36 +168,36 @@ python main.py
 }
 ```
 
-**响应体：**
+**Response:**
 
 ```json
 {
   "success": true,
-  "reply": "好的，我来帮你恢复 Windows Update 相关服务。\n\n[执行报告]\n✅ wuauserv 启动类型 → 手动\n✅ UsoSvc 启动类型 → 手动\n...\nWindows Update 已恢复，你可以尝试打开微软商店了。",
+  "reply": "好的，我来帮你恢复 Windows Update 相关服务。\n\n[执行报告]\n...\nWindows Update 已恢复，你可以尝试打开微软商店了。",
   "tools_used": ["windows_update_control"],
   "thinking": [
     {
       "step": 1,
       "phase": "reasoning",
-      "detail": "决定调用工具: windows_update_control\n参数: {'enable': True}\n\n用户说想用应用商店但打不开，这通常是因为 Windows Update 相关服务被禁用..."
+      "detail": "决定调用工具: windows_update_control\n参数: {'enable': True}\n\n用户说想用应用商店但打不开..."
     },
     {
       "step": 1,
       "phase": "tool_result",
-      "detail": "工具 windows_update_control 返回:\n────────────────────────────\n  Windows Update 控制 — 启用 (恢复更新)\n..."
+      "detail": "工具 windows_update_control 返回:\n..."
     }
   ]
 }
 ```
 
-| 字段 | 说明 |
+| Field / 字段 | Description / 说明 |
 |---|---|
-| `success` | 请求是否成功处理 |
-| `reply` | Agent 的最终自然语言回复（中文） |
-| `tools_used` | 本次实际调用的工具名列表 |
-| `thinking` | Agent 的完整思考链路，`reasoning` 为 LLM 推理，`tool_result` 为工具返回 |
+| `success` | Whether the request was handled successfully / 请求是否成功 |
+| `reply` | Agent's final natural-language response (Chinese) / Agent 的最终自然语言回复 |
+| `tools_used` | Names of tools called during this request / 本次调用的工具名列表 |
+| `thinking` | Full reasoning chain: `reasoning` = LLM decision, `tool_result` = tool output / 完整思考链路 |
 
-### `GET /health` — 健康检查
+### `GET /health` — 健康检查 / Health Check
 
 ```json
 {
@@ -181,46 +207,46 @@ python main.py
 }
 ```
 
-### `GET /tools` — 工具列表
+### `GET /tools` — 工具列表 / Tool List
 
-返回所有已注册工具的详细信息。
-
----
-
-## 内置工具
-
-| 工具名 | 功能 | 参数 |
-|---|---|---|
-| `windows_update_control` | **核心**：一键禁用/启用 WU 四大服务 + 计划任务 | `enable: bool` |
-| `check_windows_update_services` | 批量检查四大服务当前状态 | 无 |
-| `get_service_status` | 查询单个服务详情 | `service_name: str` |
-| `list_services` | 枚举/搜索 Windows 服务 | `keyword?: str` |
-
-### `windows_update_control` 做了什么
-
-| 模式 | 服务操作 | 计划任务 |
-|---|---|---|
-| `enable=False`（禁用） | wuauserv/UsoSvc/BITS/WaaSMedicSvc → 启动类型设为**禁用** → **停止** | `schtasks /disable` |
-| `enable=True`（恢复） | 启动类型恢复为**手动** → **启动** | `schtasks /enable` |
-
-每次只影响上述四个核心服务，不会误伤其他系统服务。
+Returns all registered tools with descriptions.
 
 ---
 
-## 典型使用场景
+## 内置工具 / Built-in Tools
+
+| Tool / 工具 | Function / 功能 | Parameters / 参数 |
+|---|---|---|
+| `windows_update_control` | **Core**: one-click disable/enable 4 WU services + scheduled tasks / 一键禁用/启用四大 WU 服务 + 计划任务 | `enable: bool` |
+| `check_windows_update_services` | Batch check status of all 4 WU services / 批量检查四大服务状态 | — |
+| `get_service_status` | Query a single service's details / 查询单个服务详情 | `service_name: str` |
+| `list_services` | Enumerate/search Windows services / 枚举和搜索服务 | `keyword?: str` |
+
+### `windows_update_control` behavior
+
+| Mode / 模式 | Services / 服务操作 | Scheduled Tasks / 计划任务 |
+|---|---|---|
+| `enable=False` (Disable / 禁用) | wuauserv/UsoSvc/BITS/WaaSMedicSvc → **Disabled** → **Stop** | `schtasks /disable` |
+| `enable=True` (Restore / 恢复) | Startup type → **Manual** → **Start** | `schtasks /enable` |
+
+Only these four core services are touched — other system services are unaffected.
+
+---
+
+## 典型使用场景 / Examples
 
 ```bash
-# 微软商店打不开
+# Microsoft Store not working / 微软商店打不开
 curl -X POST http://127.0.0.1:8000/api/chat \
   -H "Content-Type: application/json" \
   -d '{"message":"微软商店一直转圈打不开，帮我修复"}'
 
-# 彻底关掉自动更新
+# Completely disable automatic updates / 彻底关掉自动更新
 curl -X POST http://127.0.0.1:8000/api/chat \
   -H "Content-Type: application/json" \
   -d '{"message":"Windows 自动更新太烦了，彻底关掉"}'
 
-# 先看看状态
+# Check current status first / 先看看状态
 curl -X POST http://127.0.0.1:8000/api/chat \
   -H "Content-Type: application/json" \
   -d '{"message":"检查一下 Windows Update 相关服务现在是什么状态"}'
@@ -228,30 +254,30 @@ curl -X POST http://127.0.0.1:8000/api/chat \
 
 ---
 
-## 环境变量参考
+## 环境变量参考 / Environment Variables
 
-| 变量 | 必填 | 默认值 | 说明 |
+| Variable / 变量 | Required / 必填 | Default / 默认值 | Description / 说明 |
 |---|---|---|---|
-| `OPENAI_API_KEY` | **是** | 无 | LLM API Key，用本地模型时可填任意值 |
-| `OPENAI_BASE_URL` | 否 | `https://api.openai.com/v1` | API 地址，支持 Ollama/vLLM/中转 |
-| `MODEL_NAME` | 否 | `gpt-4o-mini` | 模型名，如 `gpt-4o`、`qwen2.5`、`llama3` |
+| `OPENAI_API_KEY` | **Yes** | — | LLM API key; use any non-empty value for local models |
+| `OPENAI_BASE_URL` | No | `https://api.openai.com/v1` | API endpoint; supports Ollama, vLLM, proxies |
+| `MODEL_NAME` | No | `gpt-4o-mini` | Model name, e.g. `gpt-4o`, `qwen2.5`, `llama3` |
 
-直接编辑 `.env` 文件即可，启动时自动加载，无需每次手动 `set`。
+Edit `.env` directly — it's loaded automatically at startup. No need to `set` env vars every time.
 
 ---
 
-## 技术栈
+## 技术栈 / Tech Stack
 
-| 层 | 选型 |
+| Layer / 层 | Choice / 选型 |
 |---|---|
-| Web 框架 | FastAPI |
-| LLM 编排 | LangChain (`create_tool_calling_agent` + `AgentExecutor`) |
-| LLM 后端 | ChatOpenAI（兼容所有 OpenAI-format API） |
-| 系统调用 | `pywin32` (Service Control Manager) + `subprocess` (schtasks) |
-| 配置管理 | `python-dotenv` |
+| Web Framework | FastAPI |
+| LLM Orchestration | LangChain (`create_tool_calling_agent` + `AgentExecutor`) |
+| LLM Backend | ChatOpenAI (any OpenAI-format compatible API) |
+| System Calls | `pywin32` (Service Control Manager) + `subprocess` (schtasks) |
+| Config Management | `python-dotenv` |
 
 ---
 
-## 许可证
+## 许可证 / License
 
 MIT
