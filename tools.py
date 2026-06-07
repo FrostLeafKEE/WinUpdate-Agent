@@ -8,6 +8,7 @@ windows_update_control，可一键禁用/启用 Windows Update 相关服务及�
 from __future__ import annotations
 
 import subprocess
+import winreg
 from typing import Optional, List
 
 import win32con
@@ -53,6 +54,21 @@ WU_SCHEDULED_TASKS = [
     r"\Microsoft\Windows\WindowsUpdate\sihboot",
 ]
 
+# --- Windows Update 注册表路径 ---
+# 这些是 GP/策略级别的控制键，优先级高于服务配置
+WU_REGISTRY_PATHS = {
+    # 禁用自动更新（策略键，最"正确"的方式）
+    "no_auto_update": {
+        "key": r"SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU",
+        "value": "NoAutoUpdate",
+    },
+    # 暂停更新的过期时间（Settings 应用方式）
+    "pause_expiry": {
+        "key": r"SOFTWARE\Microsoft\WindowsUpdate\UX\Settings",
+        "value": "PauseUpdatesExpiryTime",
+    },
+}
+
 START_TYPE_NAMES = {
     win32service.SERVICE_AUTO_START: "自动 (Automatic)",
     win32service.SERVICE_DEMAND_START: "手动 (Manual)",
@@ -60,6 +76,10 @@ START_TYPE_NAMES = {
     win32service.SERVICE_BOOT_START: "引导 (Boot)",
     win32service.SERVICE_SYSTEM_START: "系统 (System)",
 }
+
+# --- 存储修改前的原始状态，用于 enable 时精确恢复 ---
+# {service_name: original_start_type}
+_service_state_backup: dict[str, int] = {}
 
 
 # ============================================================================
@@ -236,34 +256,232 @@ def _format_task_results(results: list[dict]) -> str:
 
 
 # ============================================================================
+# 状态备份 & 恢复
+# ============================================================================
+
+def _backup_service_state(service_name: str) -> None:
+    """
+    记录服务的当前启动类型，供恢复时使用。
+    仅当该服务尚未备份时记录（首次调用时捕捉原始状态）。
+    """
+    if service_name in _service_state_backup:
+        return
+    info = _get_service_info(service_name)
+    if info.get("exists"):
+        _service_state_backup[service_name] = info["start_type"]
+
+
+def _restore_service_state(service_name: str) -> int | None:
+    """
+    将服务恢复到备份的启动类型。
+    返回恢复后的启动类型，若无法恢复则返回 None。
+    """
+    target = _service_state_backup.get(service_name)
+    if target is None:
+        return None
+    try:
+        _set_service_start_type(service_name, target)
+        return target
+    except Exception:
+        return None
+
+
+# ============================================================================
+# 注册表操作
+# ============================================================================
+
+def _set_registry_dword(key_path: str, value_name: str, data: int) -> bool:
+    """
+    写入一个 DWORD 值到注册表。父键不存在则自动创建。
+
+    返回 True 表示成功，False 表示失败。
+    """
+    try:
+        key = winreg.CreateKeyEx(
+            winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_WRITE
+        )
+        winreg.SetValueEx(key, value_name, 0, winreg.REG_DWORD, data)
+        winreg.CloseKey(key)
+        return True
+    except PermissionError:
+        return False
+    except OSError:
+        # 在某些系统上可能被安全软件阻止
+        return False
+
+
+def _delete_registry_value(key_path: str, value_name: str) -> bool:
+    """
+    删除注册表中的指定值。
+    返回 True 表示成功（或值本来就不存在），False 表示权限不足。
+    """
+    try:
+        key = winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_SET_VALUE
+        )
+        try:
+            winreg.DeleteValue(key, value_name)
+        except FileNotFoundError:
+            pass  # 值本来就不存在，不需操作
+        winreg.CloseKey(key)
+        return True
+    except PermissionError:
+        return False
+    except FileNotFoundError:
+        # 父键不存在，自然也无需删除
+        return True
+    except OSError:
+        return False
+
+
+# ============================================================================
+# 验证
+# ============================================================================
+
+def _verify_services(expected_running: bool, allow_disabled: bool = False) -> list[dict]:
+    """
+    验证所有 WU 服务的状态是否符合预期。
+
+    参数
+    ----
+    expected_running : bool
+        True  → 期望服务在运行。
+        False → 期望服务已停止。
+    allow_disabled : bool
+        True  → Disabled 启动类型是可接受的（disable 模式）。
+        False → Disabled 会被报告为异常。
+
+    返回
+    ----
+    list[dict] : 每个服务的验证结果，含 status 字段（ok / warn / error）。
+    """
+    results: list[dict] = []
+    for svc_name, svc_meta in WU_SERVICES.items():
+        info = _get_service_info(svc_name)
+        if not info.get("exists"):
+            results.append({
+                "service": svc_name,
+                "display": svc_meta["display"],
+                "status": "error",
+                "detail": "服务不存在",
+            })
+            continue
+
+        state = info["state"]
+        start_type = info["start_type"]
+
+        issues: list[str] = []
+
+        # 检查运行状态
+        if expected_running:
+            if state != win32service.SERVICE_RUNNING:
+                issues.append(f"期望 Running，实际 {info['state_name']}")
+        else:
+            if state == win32service.SERVICE_RUNNING:
+                issues.append(f"期望 Stopped，实际 {info['state_name']}")
+
+        # 检查启动类型（disable 模式允许 Disabled）
+        if not allow_disabled and start_type not in (
+            win32service.SERVICE_DEMAND_START,
+            win32service.SERVICE_AUTO_START,
+        ):
+            issues.append(f"启动类型异常: {info['start_type_name']}")
+
+        if not issues:
+            results.append({
+                "service": svc_name,
+                "display": svc_meta["display"],
+                "status": "ok",
+                "detail": f"{info['state_name']} / {info['start_type_name']}",
+            })
+        elif expected_running or not allow_disabled:
+            # enable 模式或 pause 模式下的异常 → error
+            results.append({
+                "service": svc_name,
+                "display": svc_meta["display"],
+                "status": "error",
+                "detail": "; ".join(issues),
+            })
+        else:
+            # disable 模式下仅 running 是问题 → warn
+            results.append({
+                "service": svc_name,
+                "display": svc_meta["display"],
+                "status": "warn",
+                "detail": "; ".join(issues),
+            })
+
+    return results
+
+
+def _format_verification(results: list[dict]) -> str:
+    """将验证结果格式化为可读字符串。"""
+    lines = ["", "── 状态验证 ──"]
+    ok_count = sum(1 for r in results if r["status"] == "ok")
+    warn_count = sum(1 for r in results if r["status"] == "warn")
+    error_count = sum(1 for r in results if r["status"] == "error")
+
+    for r in results:
+        icon = {"ok": "✅", "warn": "⚠️", "error": "❌"}[r["status"]]
+        lines.append(f"  {icon} [{r['service']}] {r['display']}")
+        lines.append(f"       {r['detail']}")
+
+    lines.append(f"  结果: {ok_count} 正常, {warn_count} 警告, {error_count} 异常")
+    return "\n".join(lines)
+
+
+# ============================================================================
 # @tool 装饰器 — 核心工具
 # ============================================================================
 
 @tool
-def windows_update_control(enable: bool) -> str:
+def windows_update_control(action: str) -> str:
     """
-    一键禁用或启用 Windows Update 相关服务及计划任务。
+    控制 Windows Update 的状态：安全暂停、彻底禁用或重新启用。
 
-    当 enable=False（禁用更新）时：
-      1. 将 wuauserv / UsoSvc / BITS / WaaSMedicSvc 四个服务的启动类型设为"禁用"
-      2. 强行停止这些服务
-      3. 禁用 Microsoft\\Windows\\WindowsUpdate\\ 下的计划任务
+    三种模式：
 
-    当 enable=True（恢复更新）时：
-      1. 将这四个服务的启动类型恢复为默认（手动）
-      2. 启动这些服务
-      3. 重新启用 Windows Update 计划任务
+    **action="pause" — 安全暂停（推荐）**
+    - 停止 WU 四大服务，但保持"手动"启动类型
+    - 禁用 WU 计划任务
+    - 设置 NoAutoUpdate=1 策略键
+    - ✅ 微软商店仍可正常使用
+    - ✅ 重启后不会自动更新
+    - ✅ 不会造成系统损坏
+
+    **action="disable" — 彻底禁用**
+    - 将服务设为"禁用"（无法被任何程序启动）
+    - 停止服务 + 禁用计划任务
+    - 设置 NoAutoUpdate=1 策略键
+    - ⚠️ 微软商店将无法使用
+    - ⚠️ 彻底阻断所有更新途径
+
+    **action="enable" — 恢复更新**
+    - 将服务恢复到原始启动类型（修改前的状态）
+    - 启动服务 + 启用计划任务
+    - 删除 NoAutoUpdate 策略键
+    - ✅ 完整验证所有服务状态
+    - ✅ 不会留下残留配置
 
     参数
     ----
-    enable : bool
-        True  → 恢复 Windows Update（启用服务与任务）。
-        False → 彻底禁用 Windows Update（停止服务并禁用任务）。
+    action : str
+        "pause"  → 安全暂停自动更新（保留商店功能）
+        "enable" → 完全恢复 Windows Update
+        "disable"→ 彻底禁用（阻断一切更新，包括商店）
 
     返回
     ----
-    str : 操作报告，逐项列出每个服务和任务的处理结果。
+    str : 操作报告，逐项列出每个服务和任务的处理结果，含验证状态。
     """
+    # --- 参数校验 ---
+    valid_actions = {"enable", "disable", "pause"}
+    if action not in valid_actions:
+        return (
+            f"❌ 无效的 action 参数: '{action}'。"
+            f" 有效值: {', '.join(sorted(valid_actions))}"
+        )
+
     # --- 权限前置检查 ---
     if not _is_admin():
         return (
@@ -275,20 +493,62 @@ def windows_update_control(enable: bool) -> str:
             "（快捷方式：Win+X → 终端(管理员) 或 PowerShell(管理员)）"
         )
 
-    mode_label = "启用 (恢复更新)" if enable else "禁用 (停止更新)"
-    target_start_type = (
-        win32service.SERVICE_DEMAND_START if enable else win32service.SERVICE_DISABLED
-    )
-    start_type_label = START_TYPE_NAMES.get(target_start_type, "未知")
+    # --- 模式标签 ---
+    mode_meta = {
+        "enable": ("启用 (恢复更新)", "恢复 Windows Update 至正常状态"),
+        "disable": ("彻底禁用 (停止更新)", "阻断 Windows Update 所有途径"),
+        "pause": ("安全暂停 (临时停止)", "暂停自动更新，保留商店可用"),
+    }
+    mode_label, mode_desc = mode_meta[action]
+
     lines = [
-        "=" * 56,
+        "=" * 60,
         f"  Windows Update 控制 — {mode_label}",
-        f"  目标启动类型: {start_type_label}",
-        "=" * 56,
+        f"  说明: {mode_desc}",
+        "=" * 60,
         "",
     ]
 
-    # === 阶段 1：服务控制 ===
+    # ========================================================================
+    # 阶段 1：备份原始状态（enable 时需要恢复，其他模式记录以便审计）
+    # ========================================================================
+    for svc_name in WU_SERVICES:
+        _backup_service_state(svc_name)
+
+    if action == "enable" and _service_state_backup:
+        lines.append("── 原始状态备份 ──")
+        for svc_name, orig_type in _service_state_backup.items():
+            display = WU_SERVICES[svc_name]["display"]
+            type_name = START_TYPE_NAMES.get(orig_type, f"Unknown({orig_type})")
+            lines.append(f"  📋 [{svc_name}] {display} → 原始启动类型: {type_name}")
+        lines.append("")
+
+    # ========================================================================
+    # 阶段 2：决定每种模式的目标启动类型
+    # ========================================================================
+    if action == "disable":
+        target_start_type = win32service.SERVICE_DISABLED
+        should_run = False
+    elif action == "pause":
+        target_start_type = win32service.SERVICE_DEMAND_START  # Manual, not Disabled!
+        should_run = False
+    else:  # enable
+        # 恢复时使用备份的原始类型，而不是硬编码 Manual
+        # 如果备份为空（首次运行就是 enable？），回退到 Manual
+        target_start_type = None  # per-service decision
+        should_run = True
+
+    start_type_label = START_TYPE_NAMES.get(
+        target_start_type, "Manual（后台备份）"
+    ) if target_start_type is not None else "恢复原始值"
+
+    lines.append(f"  目标操作: {'启动服务' if should_run else '停止服务'} | "
+                  f"启动类型: {start_type_label}")
+    lines.append("")
+
+    # ========================================================================
+    # 阶段 3：服务控制
+    # ========================================================================
     lines.append("── 服务操作 ──")
     svc_success_count = 0
     svc_total = len(WU_SERVICES)
@@ -296,11 +556,21 @@ def windows_update_control(enable: bool) -> str:
     for svc_name, svc_meta in WU_SERVICES.items():
         display = svc_meta["display"]
 
+        # 确定该服务的启动类型
+        if action == "enable":
+            # 恢复：优先用备份的原始值，否则用默认 Manual
+            svc_target_type = _service_state_backup.get(
+                svc_name, win32service.SERVICE_DEMAND_START
+            )
+        else:
+            svc_target_type = target_start_type
+
+        type_name = START_TYPE_NAMES.get(svc_target_type, f"Unknown({svc_target_type})")
+
         # Step A：修改启动类型
         try:
-            _set_service_start_type(svc_name, target_start_type)
-            type_label = START_TYPE_NAMES.get(target_start_type, "未知")
-            lines.append(f"  ✅ [{svc_name}] 启动类型 → {type_label}")
+            _set_service_start_type(svc_name, svc_target_type)
+            lines.append(f"  ✅ [{svc_name}] {display} → 启动类型: {type_name}")
             svc_success_count += 1
         except PermissionError as exc:
             lines.append(f"  ❌ [{svc_name}] {display} — 权限不足: {exc}")
@@ -311,34 +581,37 @@ def windows_update_control(enable: bool) -> str:
 
         # Step B：停止 / 启动服务
         try:
-            if enable:
+            if should_run:
                 win32serviceutil.StartService(svc_name)
-                lines.append(f"     ↳ 已发送启动命令")
+                lines.append("     ↳ 已发送启动命令")
             else:
                 info = _get_service_info(svc_name)
                 if info.get("state") == win32service.SERVICE_STOPPED:
-                    lines.append(f"     ↳ 服务已经处于停止状态，无需操作")
+                    lines.append("     ↳ 服务已经处于停止状态，无需操作")
                 else:
                     win32serviceutil.StopService(svc_name)
-                    lines.append(f"     ↳ 已发送停止命令")
+                    lines.append("     ↳ 已发送停止命令")
         except Exception as exc:
             error_code = getattr(exc, "winerror", 0)
             if error_code == 1056:  # 服务已在目标状态运行
-                lines.append(f"     ↳ 服务已在目标状态")
+                lines.append("     ↳ 服务已在目标状态")
             elif error_code == 1062:  # 服务尚未启动（尝试停止时）
-                lines.append(f"     ↳ 服务未在运行")
+                lines.append("     ↳ 服务未在运行")
             else:
                 lines.append(f"     ⚠️ 服务状态切换警告: {exc}")
 
     lines.append(f"  服务操作完成: {svc_success_count}/{svc_total}")
     lines.append("")
 
-    # === 阶段 2：计划任务控制 ===
+    # ========================================================================
+    # 阶段 4：计划任务控制
+    # ========================================================================
     lines.append("── 计划任务操作 ──")
-    lines.append(f"  正在{'禁用' if not enable else '启用'} Windows Update 计划任务…")
+    task_action = "禁用" if action in ("disable", "pause") else "启用"
+    lines.append(f"  正在{task_action} Windows Update 计划任务…")
     lines.append("")
 
-    task_disable_flag = not enable  # enable=True → disable=False，反之亦然
+    task_disable_flag = action in ("disable", "pause")
     task_results = _control_scheduled_tasks(disable=task_disable_flag)
     lines.append(_format_task_results(task_results))
 
@@ -346,17 +619,67 @@ def windows_update_control(enable: bool) -> str:
     lines.append(f"  任务操作完成: {task_success}/{len(task_results)}")
     lines.append("")
 
-    # === 阶段 3：总结 ===
-    lines.append("─" * 56)
-    if enable:
+    # ========================================================================
+    # 阶段 5：注册表策略控制
+    # ========================================================================
+    lines.append("── 注册表策略 ──")
+    reg_entry = WU_REGISTRY_PATHS["no_auto_update"]
+
+    if action in ("disable", "pause"):
+        # 设置 NoAutoUpdate=1
+        success = _set_registry_dword(
+            reg_entry["key"], reg_entry["value"], 1
+        )
+        if success:
+            lines.append(f"  ✅ 已设置 NoAutoUpdate=1")
+            lines.append(f"     路径: HKLM\\{reg_entry['key']}\\{reg_entry['value']}")
+        else:
+            lines.append(f"  ⚠️ 无法写入注册表策略键（可能被安全软件阻止）")
+            lines.append(f"     路径: HKLM\\{reg_entry['key']}\\{reg_entry['value']}")
+    else:  # enable
+        # 删除 NoAutoUpdate
+        success = _delete_registry_value(
+            reg_entry["key"], reg_entry["value"]
+        )
+        if success:
+            lines.append(f"  ✅ 已删除 NoAutoUpdate 策略键")
+            lines.append(f"     路径: HKLM\\{reg_entry['key']}\\{reg_entry['value']}")
+        else:
+            lines.append(f"  ⚠️ 无法删除注册表策略键（可能被安全软件阻止）")
+
+    lines.append("")
+
+    # ========================================================================
+    # 阶段 6：状态验证（enable 和 pause 必须验证，disable 也做确认）
+    # ========================================================================
+    verification = _verify_services(
+        expected_running=should_run,
+        allow_disabled=(action == "disable"),
+    )
+    lines.append(_format_verification(verification))
+    lines.append("")
+
+    # ========================================================================
+    # 阶段 7：总结
+    # ========================================================================
+    lines.append("─" * 60)
+    if action == "enable":
         lines.append("  ✅ Windows Update 已尝试恢复。")
         lines.append("  ℹ️  如需使用微软应用商店，请确保网络连接正常。")
-    else:
-        lines.append("  🛑 Windows Update 已被禁用。")
+        lines.append("  ℹ️  系统将恢复正常的自动更新检查和下载。")
+    elif action == "pause":
+        lines.append("  ⏸️  Windows Update 已安全暂停。")
+        lines.append("  ✅ 微软应用商店仍可正常使用。")
+        lines.append("  ✅ 系统不会自动下载或安装更新。")
+        lines.append("  ℹ️  手动检查更新仍可通过「设置」触发。")
+        lines.append("  ℹ️  恢复方法: windows_update_control(action=\"enable\")")
+    else:  # disable
+        lines.append("  🛑 Windows Update 已被彻底禁用。")
+        lines.append("  ⚠️  微软应用商店将无法下载或更新应用（0x80070422）。")
         lines.append("  ⚠️  系统将不会自动下载或安装更新。")
-        lines.append("  ⚠️  微软应用商店可能无法正常下载应用。")
-        lines.append("  ℹ️  恢复方法：再次调用此工具并设置 enable=True。")
-    lines.append("─" * 56)
+        lines.append("  ⚠️  部分 UWP 应用（Xbox、OneDrive 等）可能受影响。")
+        lines.append("  ℹ️  恢复方法: windows_update_control(action=\"enable\")")
+    lines.append("─" * 60)
 
     return "\n".join(lines)
 

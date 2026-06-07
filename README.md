@@ -4,7 +4,8 @@
 
 [🇨🇳 中文](./README_zh.md)
 
-> ⚠️ **Disabling Windows Update WILL break Microsoft Store.** The four services this tool manages are shared infrastructure — `enable=False` kills the Store too. This is by Windows design, not a bug.
+> ⚠️ **Using `action="disable"` WILL break Microsoft Store.** The four services this tool manages are shared infrastructure — disabling kills the Store too.
+> Use `action="pause"` instead to safely stop automatic updates while keeping the Store working. This is by Windows design, not a bug.
 
 ---
 
@@ -22,43 +23,58 @@ WinUpdate Agent wraps all of this into an **LLM Agent**. Tell it what you want i
 
 ---
 
-## ⚠️ Side Effect of Disabling Updates
+## ⚠️ Side Effects of Controlling Updates
 
 **Windows Update and Microsoft Store share the same underlying services** (`wuauserv`, `UsoSvc`, `BITS`, `WaaSMedicSvc`).
 
-When you call `windows_update_control(enable=False)` to fully disable updates:
+This tool provides three action modes so you can choose the right level of control:
 
+### `action="pause"` — Safe Pause ✅ (Recommended)
+- Stops services but keeps them at **Manual** start type
+- Microsoft Store **still works** — it can start services on demand
+- Disables scheduled tasks + sets `NoAutoUpdate=1` policy
+- After reboot: no automatic updates
+
+### `action="disable"` — Full Disable ⚠️
+- Sets services to **Disabled** (cannot be started by anything)
 - ❌ Microsoft Store will be unable to download or update apps
-- ❌ Some UWP apps may stop functioning correctly
+- ❌ Some UWP apps (Xbox, OneDrive, etc.) may stop functioning
 - ❌ The system will no longer receive security patches
 
-**This is by Windows design — not a bug in this tool.** To restore Store functionality, run `windows_update_control(enable=True)`.
+### `action="enable"` — Restore ✅
+- Restores services to their original startup type
+- Enables scheduled tasks + removes `NoAutoUpdate` policy
+- Verifies all services are back to normal
+
+**To stop updates without breaking the Store, always use `action="pause"`.**
 
 ---
 
 ## How It Works
 
 ```
-You say: "I want to use Microsoft Store, unlock it for me"
+You say: "Pause Windows Update for now, but I still need the Store"
         │
         ▼
    FastAPI POST /api/chat
         │
         ▼
    ChatOpenAI (GPT-4o-mini / any OpenAI-compatible API)
-        │  Understands intent → decides to ENABLE Windows Update
+        │  Understands intent → decides to PAUSE (not disable!)
         ▼
-   AgentExecutor calls windows_update_control(enable=True)
+   AgentExecutor calls windows_update_control(action="pause")
         │
-        ├─ Restores 4 services: wuauserv / UsoSvc / BITS / WaaSMedicSvc
-        ├─ Starts them
-        └─ Re-enables scheduled tasks under \Microsoft\Windows\WindowsUpdate\
+        ├─ Backs up original service states
+        ├─ Stops 4 services (keeps Manual start type — Store still works!)
+        ├─ Disables scheduled tasks
+        ├─ Sets NoAutoUpdate=1 registry policy
+        └─ Verifies all services are in expected state
         │
         ▼
    Returns step-by-step results + Agent's natural-language explanation
 ```
 
-The core tool `windows_update_control` mirrors the thoroughness of **WUB (Windows Update Blocker)** — it doesn't just toggle services; it also handles scheduled tasks so Windows can't silently revert your changes.
+The core tool `windows_update_control` mirrors the thoroughness of **WUB (Windows Update Blocker)** but adds safety — it doesn't just toggle services; it also handles scheduled tasks, registry policies, and verifies state so Windows can't silently revert your changes or leave your system in a broken state.
 
 ---
 
@@ -165,7 +181,7 @@ Successful startup:
     {
       "step": 1,
       "phase": "reasoning",
-      "detail": "Decided to call: windows_update_control\nParams: {'enable': True}…"
+      "detail": "Decided to call: windows_update_control\nParams: {'action': 'enable'}…"
     },
     {
       "step": 1,
@@ -202,20 +218,21 @@ Returns all registered tools with descriptions.
 ## Built-in Tools
 
 | Tool | Function | Parameters |
-|---|---|---|
-| `windows_update_control` | **Core**: one-click disable/enable 4 WU services + scheduled tasks | `enable: bool` |
+|---|---|---|---|
+| `windows_update_control` | **Core**: pause, disable, or restore WU services + scheduled tasks + registry | `action: str` ("pause"/"disable"/"enable") |
 | `check_windows_update_services` | Batch check status of all 4 WU services | — |
 | `get_service_status` | Query a single service's details | `service_name: str` |
 | `list_services` | Enumerate/search Windows services | `keyword?: str` |
 
 ### `windows_update_control` Behavior
 
-| Mode | Services | Scheduled Tasks |
-|---|---|---|
-| `enable=False` (Disable) | wuauserv/UsoSvc/BITS/WaaSMedicSvc → **Disabled** → **Stop** | `schtasks /disable` |
-| `enable=True` (Restore) | Startup type → **Manual** → **Start** | `schtasks /enable` |
+| Mode | Services | Scheduled Tasks | Registry | Store |
+|---|---|---|---|---|
+| `action="pause"` | → **Manual** → **Stop** | `schtasks /disable` | `NoAutoUpdate=1` | ✅ Works |
+| `action="disable"` | → **Disabled** → **Stop** | `schtasks /disable` | `NoAutoUpdate=1` | ❌ Broken |
+| `action="enable"` | → **Original type** → **Start** | `schtasks /enable` | Delete `NoAutoUpdate` | ✅ Works |
 
-Only these four core services are touched — other system services are unaffected.
+All modes include state verification after execution. Only these four core services are touched — other system services are unaffected.
 
 ---
 

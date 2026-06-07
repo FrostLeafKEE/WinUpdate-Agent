@@ -4,7 +4,7 @@
 
 [🇺🇸 English](./README.md)
 
-> ⚠️ **禁用 Windows 自动更新会导致微软应用商店也无法使用。** 本工具管理的四个服务是 Windows Update 和微软商店共用的底层基础设施——`enable=False` 后商店同步失效。这是 Windows 系统设计使然，并非程序 Bug。
+> ⚠️ **使用 `action="disable"` 彻底禁用会导致微软应用商店也无法使用。** 推荐使用 `action="pause"` 安全暂停自动更新——商店照常可用。这是 Windows 系统设计使然，并非程序 Bug。
 
 ---
 
@@ -26,39 +26,54 @@ WinUpdate Agent 把这一切封装成一个 **LLM Agent**。你用自然语言�
 
 **Windows Update 和微软应用商店共享同一套底层服务**（`wuauserv`、`UsoSvc`、`BITS`、`WaaSMedicSvc`）。
 
-当你调用 `windows_update_control(enable=False)` 彻底禁用更新时：
+本工具提供三种模式，按需选择：
 
+### `action="pause"` — 安全暂停 ✅（推荐）
+- 停止服务但保持**手动**启动类型
+- 微软商店**仍然可用**——商店可以按需启动服务
+- 禁用计划任务 + 设置 `NoAutoUpdate=1` 策略键
+- 重启后不会自动更新
+
+### `action="disable"` — 彻底禁用 ⚠️
+- 将服务设为**禁用**（任何程序都无法启动）
 - ❌ 微软商店将无法下载或更新应用
-- ❌ 部分 UWP 应用可能无法正常运行
+- ❌ 部分 UWP 应用（Xbox、OneDrive 等）可能无法正常运行
 - ❌ 系统将不再接收安全补丁
 
-**这是 Windows 系统设计使然，并非本工具的 Bug。** 如需恢复商店功能，重新执行 `windows_update_control(enable=True)` 即可。
+### `action="enable"` — 恢复更新 ✅
+- 将服务恢复到修改前的原始启动类型
+- 启用计划任务 + 删除 `NoAutoUpdate` 策略键
+- 验证所有服务状态恢复正常
+
+**不想破坏商店又想暂停更新？请一律使用 `action="pause"`。**
 
 ---
 
 ## 工作原理
 
 ```
-你说："我想用应用商店，帮我解开限制"
+你说："暂停 Windows 自动更新，但我还需要用商店"
         │
         ▼
    FastAPI POST /api/chat
         │
         ▼
    ChatOpenAI (GPT-4o-mini / 任何兼容 API)
-        │  理解意图 → 决定启用 Windows Update
+        │  理解意图 → 决定安全暂停（而非彻底禁用！）
         ▼
-   AgentExecutor 调用 windows_update_control(enable=True)
+   AgentExecutor 调用 windows_update_control(action="pause")
         │
-        ├─ 恢复四大服务启动类型：wuauserv / UsoSvc / BITS / WaaSMedicSvc
-        ├─ 启动这些服务
-        └─ 重新启用 \Microsoft\Windows\WindowsUpdate\ 下的计划任务
+        ├─ 备份服务原始状态
+        ├─ 停止四大服务（保持手动启动类型——商店仍可用！）
+        ├─ 禁用计划任务
+        ├─ 设置 NoAutoUpdate=1 注册表策略
+        └─ 验证所有服务处于预期状态
         │
         ▼
    返回每一步的操作结果 + Agent 的自然语言解释
 ```
 
-核心工具 `windows_update_control` 对标 **WUB (Windows Update Blocker)** 的彻底性——不仅关服务，还处理计划任务，防止 Windows 自己偷偷改回来。
+核心工具 `windows_update_control` 对标 **WUB (Windows Update Blocker)** 的彻底性，同时增加了安全保护——不仅关服务、处理计划任务，还操作注册表策略并验证状态，防止 Windows 自己偷偷改回来或留下损坏的系统状态。
 
 ---
 
@@ -165,7 +180,7 @@ python main.py
     {
       "step": 1,
       "phase": "reasoning",
-      "detail": "决定调用工具: windows_update_control\n参数: {'enable': True}…"
+      "detail": "决定调用工具: windows_update_control\n参数: {'action': 'enable'}…"
     },
     {
       "step": 1,
@@ -203,19 +218,20 @@ python main.py
 
 | 工具名 | 功能 | 参数 |
 |---|---|---|
-| `windows_update_control` | **核心**：一键禁用/启用 WU 四大服务 + 计划任务 | `enable: bool` |
+| `windows_update_control` | **核心**：暂停/禁用/恢复 WU 服务 + 计划任务 + 注册表 | `action: str`（"pause"/"disable"/"enable"） |
 | `check_windows_update_services` | 批量检查四大服务当前状态 | — |
 | `get_service_status` | 查询单个服务详情 | `service_name: str` |
 | `list_services` | 枚举/搜索 Windows 服务 | `keyword?: str` |
 
 ### `windows_update_control` 做了什么
 
-| 模式 | 服务操作 | 计划任务 |
-|---|---|---|
-| `enable=False`（禁用） | wuauserv/UsoSvc/BITS/WaaSMedicSvc → **禁用** → **停止** | `schtasks /disable` |
-| `enable=True`（恢复） | 启动类型恢复为**手动** → **启动** | `schtasks /enable` |
+| 模式 | 服务操作 | 计划任务 | 注册表 | 商店 |
+|---|---|---|---|---|
+| `action="pause"` | → **手动** → **停止** | `schtasks /disable` | `NoAutoUpdate=1` | ✅ 可用 |
+| `action="disable"` | → **禁用** → **停止** | `schtasks /disable` | `NoAutoUpdate=1` | ❌ 不可用 |
+| `action="enable"` | → **原始类型** → **启动** | `schtasks /enable` | 删除 `NoAutoUpdate` | ✅ 可用 |
 
-仅操作这四个核心服务，不误伤其他系统服务。
+所有模式执行后均进行状态验证。仅操作这四个核心服务，不误伤其他系统服务。
 
 ---
 
